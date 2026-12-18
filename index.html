@@ -1397,6 +1397,10 @@ const CONFIG = {
      the guest list and replies the same on every device. Leave "" to work on
      this device only. Setup steps are in the google-apps-script.gs file. */
   SYNC_URL: "https://script.google.com/macros/s/AKfycby1UbByEgMozFhUojdk39gveO8NdiMEAgdb-RYtNnv3xOJOi0cg1F2LZ5pRRp2GZQO4Cw/exec",
+  /* How often the Event Desk checks for new replies, in milliseconds.
+     Keep this at 10 seconds or more: every check runs the Google Script,
+     and Google limits how long scripts may run per day. */
+  SYNC_POLL_MS: 10000,
   /* Kept from the original page: real (non-sample) replies are also mirrored
      to the old Google Sheet as name + Oo/Hindi, without blocking the RSVP. */
   LEGACY_RSVP_URL: "https://script.google.com/macros/s/AKfycbzpQeGrZ6LQZSs_j02gvmryjhoGBT5Nf9go2nqZgH4vAHzH__7yVzOXRJFA2-ZN6Apmeg/exec",
@@ -2330,7 +2334,7 @@ function startSyncPolling() {
   syncPoll = setInterval(() => {
     if (document.hidden) return;
     if (isAdminHash() && adminUnlocked) pullShared();
-  }, 30000);
+  }, Math.max(3000, Number(CONFIG.SYNC_POLL_MS) || 10000));
 }
 function updateSuccessDeadlineNote(guest) {
   const note = $("#successDeadlineNote");
