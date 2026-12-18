@@ -1401,6 +1401,12 @@ const CONFIG = {
      Keep this at 10 seconds or more: every check runs the Google Script,
      and Google limits how long scripts may run per day. */
   SYNC_POLL_MS: 10000,
+  /* Realtime sync with Firebase (instant updates, no polling, no limits).
+     When databaseURL is filled in, it replaces the Google Sheet sync above. */
+  FIREBASE: {
+    databaseURL: "https://realtime-database-cf35e-default-rtdb.asia-southeast1.firebasedatabase.app",
+    path: "smart-rsvp-jannah"
+  },
   /* Kept from the original page: real (non-sample) replies are also mirrored
      to the old Google Sheet as name + Oo/Hindi, without blocking the RSVP. */
   LEGACY_RSVP_URL: "https://script.google.com/macros/s/AKfycbzpQeGrZ6LQZSs_j02gvmryjhoGBT5Nf9go2nqZgH4vAHzH__7yVzOXRJFA2-ZN6Apmeg/exec",
@@ -1571,9 +1577,12 @@ function normalizeState(raw, useSamplesWhenEmpty) {
   const src = raw && typeof raw === "object" ? raw : {};
   const event = normalizeEvent(src.event);
   const palette = src.theme && PALETTES.includes(src.theme.palette) ? src.theme.palette : DEFAULT_THEME.palette;
+  let guestSource = src.guests;
+  /* Realtime databases can turn an array into a keyed object - accept both. */
+  if (guestSource && !Array.isArray(guestSource) && typeof guestSource === "object") guestSource = Object.values(guestSource);
   let guests;
-  if (Array.isArray(src.guests)) {
-    guests = src.guests.map(normalizeGuest).filter(Boolean);
+  if (Array.isArray(guestSource)) {
+    guests = guestSource.map(normalizeGuest).filter(Boolean);
   } else {
     guests = useSamplesWhenEmpty ? makeSampleGuests() : [];
   }
@@ -1618,7 +1627,10 @@ function persistState() {
     showToast("This browser blocked local saving — changes may not survive a refresh.", "error");
     return false;
   }
-  if (syncEnabled() && adminUnlocked && !applyingRemote) schedulePush();
+  if (adminUnlocked && !applyingRemote) {
+    if (firebaseEnabled()) schedulePushFirebase();
+    else if (syncEnabled()) schedulePush();
+  }
   return true;
 }
 function loadState() {
@@ -1626,7 +1638,7 @@ function loadState() {
   try { saved = readSavedState(); } catch (e) { saved = null; }
   if (saved) {
     state = normalizeState(saved, false);
-  } else if (CONFIG.SYNC_URL) {
+  } else if (CONFIG.SYNC_URL || (CONFIG.FIREBASE && CONFIG.FIREBASE.databaseURL)) {
     /* With cross-device sync the shared list comes from the server, not samples. */
     state = normalizeState({ event: DEFAULT_EVENT, theme: DEFAULT_THEME, guests: [] }, false);
   } else {
@@ -2187,7 +2199,8 @@ function handleRsvpSubmit(event) {
   guest.message = message;
   guest.respondedAt = new Date().toISOString();
   persistState();
-  if (syncEnabled()) pushReply(guest);
+  if (firebaseEnabled()) pushFirebaseReply(guest);
+  else if (syncEnabled()) pushReply(guest);
   else if (!previewMode && !guest.sample) mirrorLegacy(guest);
   renderSuccess(guest);
   showGuestStep("success");
@@ -2214,7 +2227,8 @@ let pushTimer = null;
 let serverHasState = false;
 let syncPoll = null;
 
-function syncEnabled() { return Boolean(CONFIG.SYNC_URL) && !previewMode; }
+function firebaseEnabled() { return Boolean(CONFIG.FIREBASE && CONFIG.FIREBASE.databaseURL) && !previewMode; }
+function syncEnabled() { return Boolean(CONFIG.SYNC_URL) && !firebaseEnabled() && !previewMode; }
 
 function jsonpRequest(base, params, timeout = 9000) {
   return new Promise((resolve, reject) => {
@@ -2335,6 +2349,100 @@ function startSyncPolling() {
     if (document.hidden) return;
     if (isAdminHash() && adminUnlocked) pullShared();
   }, Math.max(3000, Number(CONFIG.SYNC_POLL_MS) || 10000));
+}
+
+/* ============================================================
+   Realtime sync · Firebase Realtime Database
+   ============================================================ */
+let fbDb = null;
+let fbApi = null;
+let fbReady = false;
+let fbPushTimer = null;
+
+async function initFirebase() {
+  if (!firebaseEnabled() || fbDb) return;
+  try {
+    const appMod = await import("https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js");
+    const dbMod = await import("https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js");
+    const app = appMod.initializeApp({ databaseURL: CONFIG.FIREBASE.databaseURL });
+    fbApi = dbMod;
+    fbDb = dbMod.getDatabase(app);
+    dbMod.onValue(dbMod.ref(fbDb, CONFIG.FIREBASE.path), snapshot => {
+      fbReady = true;
+      const remote = snapshot.val();
+      serverHasState = Boolean(remote);
+      if (!remote) {
+        if (adminUnlocked) pushFirebaseState();
+        return;
+      }
+      applyRemoteState(normalizeState(remote, false));
+    });
+  } catch (e) {
+    console.warn("Firebase could not start:", e);
+  }
+}
+
+function applyRemoteState(next) {
+  applyingRemote = true;
+  try {
+    state = next;
+    persistState();
+    applyPalette(state.theme.palette);
+    renderInvitation();
+    updateDeadlineUI();
+    updateAdminDeadlineUI();
+    if (isAdminHash() && adminUnlocked) renderAdmin();
+    if (activeGuestId && !$("#guestView").hidden) {
+      const guest = findGuest(activeGuestId);
+      if (!guest) switchGuest(true);
+      else if (guestStep === "success") renderSuccess(guest);
+    }
+  } finally {
+    applyingRemote = false;
+  }
+}
+
+function schedulePushFirebase() {
+  clearTimeout(fbPushTimer);
+  fbPushTimer = setTimeout(() => { fbPushTimer = null; pushFirebaseState(); }, 700);
+}
+
+function pushFirebaseState() {
+  if (!fbDb || !fbApi) return;
+  serverHasState = true;
+  fbApi.runTransaction(fbApi.ref(fbDb, CONFIG.FIREBASE.path), current => {
+    const next = clone(state);
+    if (current && Array.isArray(current.guests)) {
+      /* Keep replies that arrived after the organizer's last refresh. */
+      const byId = new Map(current.guests.map(g => [g.id, g]));
+      next.guests.forEach(g => {
+        const cur = byId.get(g.id);
+        if (cur && cur.respondedAt && (!g.respondedAt || new Date(cur.respondedAt) > new Date(g.respondedAt))) {
+          g.rsvp = cur.rsvp;
+          g.additional = cur.additional;
+          g.additionalNames = cur.additionalNames;
+          g.message = cur.message;
+          g.respondedAt = cur.respondedAt;
+        }
+      });
+    }
+    return next;
+  });
+}
+
+function pushFirebaseReply(guest) {
+  if (!fbDb || !fbApi) return;
+  fbApi.runTransaction(fbApi.ref(fbDb, CONFIG.FIREBASE.path), current => {
+    if (!current || !Array.isArray(current.guests)) return current;
+    const g = current.guests.find(x => x.id === guest.id);
+    if (!g) return current;
+    g.rsvp = guest.rsvp;
+    g.additional = guest.additional;
+    g.additionalNames = guest.additionalNames;
+    g.message = guest.message;
+    g.respondedAt = guest.respondedAt;
+    return current;
+  });
 }
 function updateSuccessDeadlineNote(guest) {
   const note = $("#successDeadlineNote");
@@ -3196,7 +3304,9 @@ function handleLoginSubmit(event) {
   renderCurrentRoute();
   window.scrollTo(0, 0);
   showToast("Event Desk unlocked.");
-  if (syncEnabled()) syncAfterUnlock();
+  if (firebaseEnabled()) {
+    if (fbReady && !serverHasState) pushFirebaseState();
+  } else if (syncEnabled()) syncAfterUnlock();
 }
 function lockAdmin() {
   adminUnlocked = false;
@@ -3459,6 +3569,7 @@ function init() {
   updateDeadlineUI();
   if ($("#guestFilter")) $("#guestFilter").value = "all";
   setInterval(tickDeadline, 20000);
+  if (firebaseEnabled()) initFirebase();
   if (syncEnabled()) {
     pullShared();
     startSyncPolling();
