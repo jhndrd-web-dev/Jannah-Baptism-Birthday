@@ -1393,6 +1393,10 @@ body.preview-mode{padding-top:76px}
 const CONFIG = {
   ADMIN_PIN: "2468",
   STORAGE_KEY: "smart_rsvp_jannah_v1",
+  /* Paste your Google Apps Script Web app URL here (it ends with /exec) to keep
+     the guest list and replies the same on every device. Leave "" to work on
+     this device only. Setup steps are in the google-apps-script.gs file. */
+  SYNC_URL: "https://script.google.com/macros/s/AKfycby1UbByEgMozFhUojdk39gveO8NdiMEAgdb-RYtNnv3xOJOi0cg1F2LZ5pRRp2GZQO4Cw/exec",
   /* Kept from the original page: real (non-sample) replies are also mirrored
      to the old Google Sheet as name + Oo/Hindi, without blocking the RSVP. */
   LEGACY_RSVP_URL: "https://script.google.com/macros/s/AKfycbzpQeGrZ6LQZSs_j02gvmryjhoGBT5Nf9go2nqZgH4vAHzH__7yVzOXRJFA2-ZN6Apmeg/exec",
@@ -1604,19 +1608,23 @@ function persistState() {
   if (previewMode) return true;
   try {
     localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify(state));
-    return true;
   } catch (e) {
     storageAvailable = false;
     console.warn("Could not save RSVP data:", e);
     showToast("This browser blocked local saving — changes may not survive a refresh.", "error");
     return false;
   }
+  if (syncEnabled() && adminUnlocked && !applyingRemote) schedulePush();
+  return true;
 }
 function loadState() {
   let saved = null;
   try { saved = readSavedState(); } catch (e) { saved = null; }
   if (saved) {
     state = normalizeState(saved, false);
+  } else if (CONFIG.SYNC_URL) {
+    /* With cross-device sync the shared list comes from the server, not samples. */
+    state = normalizeState({ event: DEFAULT_EVENT, theme: DEFAULT_THEME, guests: [] }, false);
   } else {
     state = normalizeState({ event: DEFAULT_EVENT, theme: DEFAULT_THEME, guests: makeSampleGuests() }, true);
     if (!previewMode) persistState();
@@ -2175,7 +2183,8 @@ function handleRsvpSubmit(event) {
   guest.message = message;
   guest.respondedAt = new Date().toISOString();
   persistState();
-  if (!previewMode && !guest.sample) mirrorLegacy(guest);
+  if (syncEnabled()) pushReply(guest);
+  else if (!previewMode && !guest.sample) mirrorLegacy(guest);
   renderSuccess(guest);
   showGuestStep("success");
   showToast(guest.rsvp === "attending" ? "Your reply has been saved. See you there!" : "Your reply has been saved.");
@@ -2190,6 +2199,138 @@ function mirrorLegacy(guest) {
       keepalive: true
     }).catch(() => {});
   } catch (e) { /* non-blocking mirror */ }
+}
+
+/* ============================================================
+   Cross-device sync · Google Apps Script Web app
+   ============================================================ */
+let applyingRemote = false;
+let syncBusy = false;
+let pushTimer = null;
+let serverHasState = false;
+let syncPoll = null;
+
+function syncEnabled() { return Boolean(CONFIG.SYNC_URL) && !previewMode; }
+
+function jsonpRequest(base, params, timeout = 9000) {
+  return new Promise((resolve, reject) => {
+    const cb = "srJsonp_" + Math.random().toString(36).slice(2, 10);
+    let script = null;
+    const url = new URL(base);
+    Object.keys(params || {}).forEach(key => {
+      const value = params[key];
+      if (value !== undefined && value !== null) url.searchParams.set(key, value);
+    });
+    url.searchParams.set("callback", cb);
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+      if (script) script.remove();
+    };
+    const timer = setTimeout(() => { cleanup(); reject(new Error("timeout")); }, timeout);
+    window[cb] = data => { cleanup(); resolve(data); };
+    script = document.createElement("script");
+    script.src = url.toString();
+    script.onerror = () => { cleanup(); reject(new Error("network")); };
+    document.head.appendChild(script);
+  });
+}
+
+async function pullShared() {
+  if (!syncEnabled() || syncBusy || pushTimer) return false;
+  syncBusy = true;
+  const adminMode = adminUnlocked && isAdminHash();
+  try {
+    const data = await jsonpRequest(CONFIG.SYNC_URL, { mode: adminMode ? "admin" : "guest", key: adminMode ? String(CONFIG.ADMIN_PIN) : "" });
+    if (!data || data.ok !== true) return false;
+    serverHasState = Boolean(data.state);
+    if (!data.state) return false;
+    const pulled = normalizeState(data.state, false);
+    if (!adminMode) {
+      /* Guest devices only receive names and plus-one limits; keep a reply that
+         was made on this device for the same guest instead of wiping it. */
+      const local = new Map(state.guests.map(g => [g.id, g]));
+      pulled.guests.forEach(g => {
+        const lg = local.get(g.id);
+        if (lg && lg.respondedAt && lg.rsvp === g.rsvp) {
+          g.additional = lg.additional;
+          g.additionalNames = lg.additionalNames;
+          g.message = lg.message;
+          g.respondedAt = lg.respondedAt;
+        }
+      });
+    }
+    applyingRemote = true;
+    state = pulled;
+    persistState();
+    applyPalette(state.theme.palette);
+    renderInvitation();
+    updateDeadlineUI();
+    updateAdminDeadlineUI();
+    if (adminMode) renderAdmin();
+    if (activeGuestId && !$("#guestView").hidden) {
+      const guest = findGuest(activeGuestId);
+      if (!guest) switchGuest(true);
+      else if (guestStep === "success") renderSuccess(guest);
+    }
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    applyingRemote = false;
+    syncBusy = false;
+  }
+}
+
+function schedulePush() {
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => { pushTimer = null; pushState(); }, 700);
+}
+
+async function pushState() {
+  if (!syncEnabled() || !adminUnlocked) return false;
+  try {
+    const res = await fetch(CONFIG.SYNC_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action: "state", key: String(CONFIG.ADMIN_PIN), state })
+    });
+    serverHasState = true;
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function pushReply(guest) {
+  if (!syncEnabled()) return false;
+  try {
+    const res = await fetch(CONFIG.SYNC_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "rsvp", guestId: guest.id, rsvp: guest.rsvp,
+        additional: guest.additional, additionalNames: guest.additionalNames,
+        message: guest.message, respondedAt: guest.respondedAt
+      })
+    });
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function syncAfterUnlock() {
+  const applied = await pullShared();
+  if (!applied && !serverHasState) await pushState();
+}
+
+function startSyncPolling() {
+  if (!syncEnabled() || syncPoll) return;
+  syncPoll = setInterval(() => {
+    if (document.hidden) return;
+    if (isAdminHash() && adminUnlocked) pullShared();
+  }, 30000);
 }
 function updateSuccessDeadlineNote(guest) {
   const note = $("#successDeadlineNote");
@@ -3051,6 +3192,7 @@ function handleLoginSubmit(event) {
   renderCurrentRoute();
   window.scrollTo(0, 0);
   showToast("Event Desk unlocked.");
+  if (syncEnabled()) syncAfterUnlock();
 }
 function lockAdmin() {
   adminUnlocked = false;
@@ -3275,7 +3417,12 @@ function bindEvents() {
   window.addEventListener("hashchange", renderCurrentRoute);
   window.addEventListener("popstate", renderCurrentRoute);
   window.addEventListener("storage", handleStorageSync);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) tickDeadline(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    tickDeadline();
+    if (!syncEnabled()) return;
+    if ((isAdminHash() && adminUnlocked) || guestStep === "gate") pullShared();
+  });
 
   /* Keep the Enter key in the gate input friendly across browsers */
   if (gateNameInput) gateNameInput.addEventListener("keydown", event => {
@@ -3308,6 +3455,10 @@ function init() {
   updateDeadlineUI();
   if ($("#guestFilter")) $("#guestFilter").value = "all";
   setInterval(tickDeadline, 20000);
+  if (syncEnabled()) {
+    pullShared();
+    startSyncPolling();
+  }
 }
 init();
 })();
