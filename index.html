@@ -640,6 +640,7 @@ body.preview-mode{padding-top:76px}
   *,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
 
+
 /* ============================================================
    Invitation restyle · watercolor celebration card
    ============================================================ */
@@ -826,6 +827,26 @@ body.preview-mode{padding-top:76px}
   .host-prefix{font-size:7.5px}
   .reply-chip{font-size:10px;padding:6px 10px}
   .invite-tagline{font-size:8px}
+}
+
+/* ---------- Phone performance ----------
+   Kept last so it wins over the invitation styles above. Phones re-composite
+   the screen on every scroll frame, so the expensive full-screen effects are
+   swapped for cheap look-alikes on small screens: no backdrop blur, no blend
+   modes, no per-butterfly shadow filters. */
+@media(max-width:720px){
+  .surface{
+    -webkit-backdrop-filter:none;backdrop-filter:none;
+    background:linear-gradient(180deg,rgba(255,253,248,.95),rgba(255,251,243,.9));
+    box-shadow:0 16px 40px rgba(72,62,40,.09),inset 0 1px 0 rgba(255,255,255,.8);
+  }
+  body::before{mix-blend-mode:normal;opacity:.05}
+  .bg-blob,.invite-blob{filter:none}
+  .invite-card{box-shadow:0 12px 30px rgba(96,70,44,.11),0 2px 8px rgba(96,70,44,.05)}
+  .invite-card::after{display:none}
+  .butterfly{filter:none;will-change:transform}
+  .scene-princess,.scene-castle,.deco-hearts,.deco-bunting{will-change:transform}
+  dialog.modal::backdrop{-webkit-backdrop-filter:none;backdrop-filter:none}
 }
 </style>
 </head>
@@ -1777,10 +1798,15 @@ function shortLabel(label, fallback) {
   const part = String(label || "").split("·")[0].trim();
   return part || fallback;
 }
-let bfTrailRAF = 0;
+let bfTrailTimer = 0;
+let bfTrailObserver = null;
 function initButterflyTrails() {
-  cancelAnimationFrame(bfTrailRAF);
-  bfTrailRAF = 0;
+  /* Sparkle trail: runs on a light 5x/second timer (not every animation frame),
+     measures only a few butterflies per tick, and stops completely while the
+     card is off screen or the tab is hidden. Phones get fewer sparkles. */
+  clearInterval(bfTrailTimer);
+  bfTrailTimer = 0;
+  if (bfTrailObserver) { bfTrailObserver.disconnect(); bfTrailObserver = null; }
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const card = $("#guestInvite");
   if (!card) return;
@@ -1793,29 +1819,40 @@ function initButterflyTrails() {
     layer.setAttribute("aria-hidden", "true");
     card.appendChild(layer);
   }
-  let last = 0;
-  const step = ts => {
-    if (ts - last > 170) {
-      last = ts;
-      const cr = card.getBoundingClientRect();
-      butterflies.forEach((bf, i) => {
-        if (Math.random() > 0.55 || layer.childElementCount > 90) return;
-        const r = bf.getBoundingClientRect();
-        if (r.width < 2) return;
-        const s = document.createElement("span");
-        s.className = "glitter g" + ((i % 3) + 1);
-        s.style.left = (r.left - cr.left + r.width / 2 + (Math.random() * 12 - 6)) + "px";
-        s.style.top = (r.top - cr.top + r.height / 2 + (Math.random() * 12 - 6)) + "px";
-        s.style.setProperty("--dx", (Math.random() * 18 - 9).toFixed(1) + "px");
-        s.style.setProperty("--dy", (8 + Math.random() * 14).toFixed(1) + "px");
-        s.style.setProperty("--sz", (4 + Math.random() * 5).toFixed(1) + "px");
-        layer.appendChild(s);
-        setTimeout(() => s.remove(), 1200);
-      });
-    }
-    bfTrailRAF = requestAnimationFrame(step);
+  const small = window.matchMedia("(max-width: 720px)").matches;
+  const maxGlitter = small ? 30 : 90;
+  const perTick = small ? 3 : 6;
+  const emit = () => {
+    if (document.hidden || layer.childElementCount >= maxGlitter) return;
+    const cr = card.getBoundingClientRect();
+    if (cr.width < 2 || cr.bottom < -50 || cr.top > (window.innerHeight || 0) + 50) return;
+    const picked = new Set();
+    const count = Math.min(perTick, butterflies.length);
+    while (picked.size < count) picked.add(Math.floor(Math.random() * butterflies.length));
+    picked.forEach(i => {
+      const r = butterflies[i].getBoundingClientRect();
+      if (r.width < 2) return;
+      const s = document.createElement("span");
+      s.className = "glitter g" + ((i % 3) + 1);
+      s.style.left = (r.left - cr.left + r.width / 2 + (Math.random() * 12 - 6)) + "px";
+      s.style.top = (r.top - cr.top + r.height / 2 + (Math.random() * 12 - 6)) + "px";
+      s.style.setProperty("--dx", (Math.random() * 18 - 9).toFixed(1) + "px");
+      s.style.setProperty("--dy", (8 + Math.random() * 14).toFixed(1) + "px");
+      s.style.setProperty("--sz", (4 + Math.random() * 5).toFixed(1) + "px");
+      s.addEventListener("animationend", () => s.remove(), { once: true });
+      layer.appendChild(s);
+    });
   };
-  bfTrailRAF = requestAnimationFrame(step);
+  const start = () => { if (!bfTrailTimer) bfTrailTimer = setInterval(emit, 200); };
+  const stop = () => { clearInterval(bfTrailTimer); bfTrailTimer = 0; };
+  if ("IntersectionObserver" in window) {
+    bfTrailObserver = new IntersectionObserver(entries => {
+      if (entries[entries.length - 1].isIntersecting) start(); else stop();
+    }, { threshold: 0 });
+    bfTrailObserver.observe(card);
+  } else {
+    start();
+  }
 }
 const bfFacing = {};
 function butterflySVG(cls, wing, wingLight) {
